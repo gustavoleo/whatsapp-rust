@@ -1,0 +1,227 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create a release with the built artifacts'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-feature=+crt-static"
+  PROTOC_VERSION: '3.25.3'
+
+jobs:
+  build-windows:
+    name: Build Windows (${{ matrix.target }})
+    runs-on: windows-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          # Uncomment for ARM64 support
+          # - aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2025-12-19
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+        continue-on-error: true
+
+      - name: Run Clippy
+        run: cargo clippy --target ${{ matrix.target }} -- -D warnings
+        continue-on-error: true
+
+      - name: Build Release Binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Run Tests
+        run: cargo test --release --target ${{ matrix.target }}
+        continue-on-error: true
+
+      - name: Prepare Artifacts
+        shell: pwsh
+        run: |
+          $artifactDir = "artifacts-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $artifactDir
+
+          # Copy main binaries
+          Get-ChildItem "target/${{ matrix.target }}/release/*.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch "\.d$" } |
+            ForEach-Object {
+              Copy-Item $_.FullName $artifactDir
+              Write-Host "Copied: $($_.Name)"
+            }
+
+          # Copy example binaries if they exist
+          if (Test-Path "target/${{ matrix.target }}/release/examples") {
+            Get-ChildItem "target/${{ matrix.target }}/release/examples/*.exe" -ErrorAction SilentlyContinue |
+              ForEach-Object {
+                Copy-Item $_.FullName $artifactDir
+                Write-Host "Copied example: $($_.Name)"
+              }
+          }
+
+          # List what we copied
+          Write-Host "`nArtifact contents:"
+          Get-ChildItem $artifactDir | ForEach-Object {
+            $sizeMB = [math]::Round($_.Length / 1MB, 2)
+            Write-Host "  $($_.Name): $sizeMB MB"
+          }
+
+      - name: Verify Static Linking
+        shell: pwsh
+        run: |
+          $artifactDir = "artifacts-${{ matrix.target }}"
+          $exeFiles = Get-ChildItem "$artifactDir/*.exe" -ErrorAction SilentlyContinue
+
+          foreach ($exe in $exeFiles) {
+            Write-Host "`nChecking dependencies for $($exe.Name):"
+
+            # Find dumpbin
+            $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+            $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+
+            if ($dumpbin) {
+              $deps = & $dumpbin.FullName /dependents $exe.FullName 2>&1
+              $deps | Where-Object { $_ -match "\.dll" } | ForEach-Object { Write-Host "  $_" }
+
+              $hasCrtDep = $deps | Where-Object { $_ -match "VCRUNTIME|MSVCP|ucrtbase" }
+              if ($hasCrtDep) {
+                Write-Host "::warning::Binary has CRT dependencies (not fully static)"
+              } else {
+                Write-Host "Binary appears to be statically linked"
+              }
+            } else {
+              Write-Host "dumpbin not found, skipping dependency check"
+            }
+          }
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-rust-${{ matrix.target }}
+          path: artifacts-${{ matrix.target }}/*.exe
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Cross-compile from Linux (alternative build method)
+  cross-compile:
+    name: Cross-Compile (Linux to Windows)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2025-12-19
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-cross-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            linux-cross-cargo-
+
+      - name: Build Release Binary
+        run: |
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Prepare Artifacts
+        run: |
+          mkdir -p artifacts-cross
+          find target/x86_64-pc-windows-gnu/release -maxdepth 1 -name "*.exe" -exec cp {} artifacts-cross/ \;
+          find target/x86_64-pc-windows-gnu/release/examples -name "*.exe" -exec cp {} artifacts-cross/ \; 2>/dev/null || true
+          ls -lh artifacts-cross/
+
+      - name: Upload Cross-Compiled Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-rust-x86_64-pc-windows-gnu
+          path: artifacts-cross/*.exe
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Create release when a tag is pushed
+  release:
+    name: Create Release
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          pattern: whatsapp-rust-*
+
+      - name: Prepare Release Files
+        run: |
+          mkdir -p final-release
+          find release-files -name "*.exe" -exec cp {} final-release/ \;
+          ls -lh final-release/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: final-release/*
+          generate_release_notes: true
+          draft: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

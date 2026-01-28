@@ -105,6 +105,10 @@ uuid = { version = "1.0", features = ["v4"] }
 name = "benchmark"
 required-features = ["danger-skip-tls-verify"]
 
+[[example]]
+name = "windows_bot"
+required-features = ["signal"]
+
 [profile.release]
 opt-level = "z"
 debug = false

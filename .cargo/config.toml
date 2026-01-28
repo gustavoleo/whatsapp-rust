@@ -1,0 +1,33 @@
+# Cargo configuration for Windows builds
+#
+# This configuration enables static linking of the C runtime on Windows
+# to produce a standalone executable without external DLL dependencies.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Static CRT linking - produces standalone exe without VCRUNTIME*.dll
+    "-C", "target-feature=+crt-static",
+    # Enable Link-Time Code Generation for better optimization
+    "-C", "link-arg=/LTCG",
+]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    # Static CRT linking for MinGW toolchain
+    "-C", "target-feature=+crt-static",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    # Static CRT linking for ARM64 Windows
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/LTCG",
+]
+
+# Use git CLI for fetching (helps with some corporate proxy/firewall setups)
+[net]
+git-fetch-with-cli = true
+
+# Registry settings
+[registries.crates-io]
+protocol = "sparse"
